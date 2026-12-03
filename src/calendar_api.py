@@ -1,17 +1,17 @@
 """This module interacts with the Google Calendar API to add events to the shared family calendar and list what's coming up.
 
-Signs in as a Google *service account* whose key JSON is stored in AWS
-Secrets Manager. The family calendar must be shared with that service
-account's email address.
+Signs in to Google with Workload Identity Federation: no Google key is
+stored anywhere. The Lambda proves who it is with its own AWS role (the
+short-lived credentials Lambda puts in its environment), Google swaps that
+for a short-lived token for the family service account, and the calendar is
+shared with that service account's email address.
 """
 
-import json
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 
-import boto3
+from google.auth import aws
 from google.auth.transport.requests import AuthorizedSession
-from google.oauth2 import service_account
 
 import config
 
@@ -19,11 +19,41 @@ _API = "https://www.googleapis.com/calendar/v3/calendars"
 _SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 
 
+def credential_config() -> dict:
+    """The Google "credential configuration" for an AWS workload.
+
+    This is the same JSON that Google Cloud's "Download config" button gives
+    you. None of it is secret, so it's built here from the template's
+    parameters instead of being stored as a file.
+    """
+    audience = (
+        f"//iam.googleapis.com/projects/{config.GOOGLE_PROJECT_NUMBER}/locations/global/"
+        f"workloadIdentityPools/{config.GOOGLE_POOL_ID}/providers/{config.GOOGLE_PROVIDER_ID}"
+    )
+    return {
+        "type": "external_account",
+        "audience": audience,
+        "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "service_account_impersonation_url": (
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+            f"{config.GOOGLE_SERVICE_ACCOUNT}:generateAccessToken"
+        ),
+        "credential_source": {
+            # Lambda sets AWS_REGION and the AWS_ACCESS_KEY_ID /
+            # AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN variables, which
+            # google-auth reads directly.
+            "environment_id": "aws1",
+            "regional_cred_verification_url": (
+                "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+            ),
+        },
+    }
+
+
 @lru_cache(maxsize=1)
 def _session() -> AuthorizedSession:
-    secret = boto3.client("secretsmanager").get_secret_value(SecretId=config.GOOGLE_SECRET_ARN)
-    info = json.loads(secret["SecretString"])
-    creds = service_account.Credentials.from_service_account_info(info, scopes=_SCOPES)
+    creds = aws.Credentials.from_info(credential_config(), scopes=_SCOPES)
     return AuthorizedSession(creds)
 
 

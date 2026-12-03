@@ -7,11 +7,14 @@
 stack_name = "family-aiassistant"
 region = "us-east-1"
 resolve_s3 = true
-capabilities = "CAPABILITY_IAM"
+# NAMED_IAM because the Lambda role has a fixed name (Google trusts it by name).
+capabilities = "CAPABILITY_NAMED_IAM"
 confirm_changeset = true
 parameter_overrides = [
   "OriginationIdentity=phone-0123456789abcdef0123456789abcdef",
   "GoogleCalendarId=example1234567890@group.calendar.google.com",
   "FamilyTimeZone=America/New_York",
   "FamilyName=Example",
+  "GoogleProjectNumber=123456789012",
+  "GoogleServiceAccountEmail=family-calendar@example-project.iam.gserviceaccount.com",
 ]

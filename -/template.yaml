@@ -1,0 +1,243 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Family texting assistant. Family members text a phone number, Claude (on
+  Amazon Bedrock) works out what they want, and the assistant adds events to
+  the shared family Google Calendar, answers "what's coming up?", and schedules
+  reminder texts.
+
+# Parameters: the values you choose when you run `sam deploy --guided`.
+Parameters:
+  OriginationIdentity:
+    Type: String
+    Description: >
+      The phone number the family texts, from AWS End User Messaging SMS.
+      Use its Phone number ID (phone-abc123...) or its ARN.
+  GoogleCalendarId:
+    Type: String
+    Description: >
+      The ID of the shared family Google Calendar
+      (looks like abc123@group.calendar.google.com).
+  FamilyTimeZone:
+    Type: String
+    Default: America/New_York
+    Description: The family's time zone, as an IANA name (America/Chicago, Europe/London, ...).
+  FamilyName:
+    Type: String
+    Default: Family
+    Description: Used in the assistant's greeting, e.g. "the Garcia family assistant".
+  ModelId:
+    Type: String
+    Default: anthropic.claude-opus-5-5
+    Description: The Claude model on Amazon Bedrock.
+  FallbackModelId:
+    Type: String
+    Default: anthropic.claude-opus-4-8
+    Description: Model to retry on if the main model declines a request.
+  # Google sign-in (Workload Identity Federation). None of these are secrets.
+  GoogleProjectNumber:
+    Type: String
+    Description: Your Google Cloud project NUMBER (digits only, not the project ID).
+  GoogleServiceAccountEmail:
+    Type: String
+    Description: The service account email, like family-calendar@my-project.iam.gserviceaccount.com.
+  GooglePoolId:
+    Type: String
+    Default: family-assistant
+    Description: The Workload Identity Pool ID you created in Google Cloud.
+  GoogleProviderId:
+    Type: String
+    Default: aws
+    Description: The AWS provider ID inside that pool.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 60
+    MemorySize: 512
+    Architectures: [arm64]
+
+Resources:
+  # 1. Incoming texts land on this SNS topic.
+  InboundSmsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-inbound-sms"
+
+  InboundSmsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref InboundSmsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEndUserMessagingToPublish
+            Effect: Allow
+            Principal:
+              Service: sms-voice.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref InboundSmsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # 2. Data. Two small DynamoDB tables, pay-per-request
+  # Only these phone numbers get answers.
+  # Item: { phone: "+15551234567", name: "Mom", email: "mom@example.com" }
+  FamilyMembersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-family-members"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: phone
+          AttributeType: S
+      KeySchema:
+        - AttributeName: phone
+          KeyType: HASH
+
+  # Actions waiting for a "YES". One per phone number, expires on its own.
+  PendingActionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-pending-actions"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: phone
+          AttributeType: S
+      KeySchema:
+        - AttributeName: phone
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  # 3. The Lambda's role. It has a FIXED name so Google can be told to trust
+  #    it (Workload Identity Federation). No Google key is stored anywhere:
+  #    the function proves who it is with this role's short-lived AWS
+  #    credentials and Google gives it a short-lived token in return.
+  AssistantRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-assistant"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AssistantPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadFamilyMembers
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Scan]
+                Resource: !GetAtt FamilyMembersTable.Arn
+              - Sid: PendingActions
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt PendingActionsTable.Arn
+              - Sid: CallClaudeOnBedrock
+                Effect: Allow
+                Action: bedrock-mantle:CreateInference
+                Resource: "*"
+              - Sid: SendTexts
+                Effect: Allow
+                Action: sms-voice:SendTextMessage
+                Resource: "*"
+              - Sid: CreateReminderSchedules
+                Effect: Allow
+                Action: scheduler:CreateSchedule
+                Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ReminderScheduleGroup}/*"
+              - Sid: HandSchedulerItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SchedulerInvokeRole.Arn
+
+  # 4. Reminders. The assistant creates one-time EventBridge schedules in this
+  #    group; each one calls the Lambda function at the right moment.
+  ReminderScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-reminders"
+
+  # The role EventBridge Scheduler uses to call the function.
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: InvokeAssistant
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                # Built from the name (not !GetAtt)
+                Resource:
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-assistant"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-assistant:*"
+
+  # 5. Lambda function.
+  #    - Incoming text (from SNS) goes to Claude and a repply is sent via SMS
+  #    - Reminder (from the scheduler) sends the reminder texts if specified 
+  AssistantFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-assistant"
+      CodeUri: src/
+      Handler: app.handler
+      Role: !GetAtt AssistantRole.Arn
+
+      # A failed run texts "something went wrong" instead of retrying
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      Environment:
+        Variables:
+          FAMILY_TABLE: !Ref FamilyMembersTable
+          PENDING_TABLE: !Ref PendingActionsTable
+          GOOGLE_PROJECT_NUMBER: !Ref GoogleProjectNumber
+          GOOGLE_POOL_ID: !Ref GooglePoolId
+          GOOGLE_PROVIDER_ID: !Ref GoogleProviderId
+          GOOGLE_SERVICE_ACCOUNT: !Ref GoogleServiceAccountEmail
+          GOOGLE_CALENDAR_ID: !Ref GoogleCalendarId
+          FAMILY_TIMEZONE: !Ref FamilyTimeZone
+          FAMILY_NAME: !Ref FamilyName
+          ORIGINATION_IDENTITY: !Ref OriginationIdentity
+          MODEL_ID: !Ref ModelId
+          FALLBACK_MODEL_ID: !Ref FallbackModelId
+          SCHEDULE_GROUP: !Ref ReminderScheduleGroup
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Events:
+        IncomingText:
+          Type: SNS
+          Properties:
+            Topic: !Ref InboundSmsTopic
+
+Outputs:
+  InboundSmsTopicArn:
+    Description: Point your phone number's two-way SMS at this topic.
+    Value: !Ref InboundSmsTopic
+  LambdaRoleName:
+    Description: The AWS role Google must trust (see README, Google Calendar step 6).
+    Value: !Ref AssistantRole
+  FamilyMembersTableName:
+    Description: Add family members here (see scripts/add_member.sh).
+    Value: !Ref FamilyMembersTable
+  FunctionLogs:
+    Description: Where to look when something goes wrong.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${AWS::StackName}-assistant"

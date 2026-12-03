@@ -5,7 +5,10 @@ from zoneinfo import ZoneInfo
 
 FAMILY_TABLE = os.environ.get("FAMILY_TABLE", "family-members")
 PENDING_TABLE = os.environ.get("PENDING_TABLE", "pending-actions")
-GOOGLE_SECRET_ARN = os.environ.get("GOOGLE_SECRET_ARN", "")
+GOOGLE_PROJECT_NUMBER = os.environ.get("GOOGLE_PROJECT_NUMBER", "")
+GOOGLE_POOL_ID = os.environ.get("GOOGLE_POOL_ID", "family-assistant")
+GOOGLE_PROVIDER_ID = os.environ.get("GOOGLE_PROVIDER_ID", "aws")
+GOOGLE_SERVICE_ACCOUNT = os.environ.get("GOOGLE_SERVICE_ACCOUNT", "")
 GOOGLE_CALENDAR_ID = os.environ.get("GOOGLE_CALENDAR_ID", "")
 FAMILY_NAME = os.environ.get("FAMILY_NAME", "Family")
 TIMEZONE_NAME = os.environ.get("FAMILY_TIMEZONE", "America/New_York")

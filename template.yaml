@@ -34,6 +34,21 @@ Parameters:
     Type: String
     Default: anthropic.claude-opus-4-8
     Description: Model to retry on if the main model declines a request.
+  # Google sign-in (Workload Identity Federation). None of these are secrets.
+  GoogleProjectNumber:
+    Type: String
+    Description: Your Google Cloud project NUMBER (digits only, not the project ID).
+  GoogleServiceAccountEmail:
+    Type: String
+    Description: The service account email, like family-calendar@my-project.iam.gserviceaccount.com.
+  GooglePoolId:
+    Type: String
+    Default: family-assistant
+    Description: The Workload Identity Pool ID you created in Google Cloud.
+  GoogleProviderId:
+    Type: String
+    Default: aws
+    Description: The AWS provider ID inside that pool.
 
 Globals:
   Function:
@@ -97,14 +112,52 @@ Resources:
         AttributeName: expires_at
         Enabled: true
 
-  # 3. The Google service account key lives here. The stack creates an empty
-  #    secret; you paste the key JSON into it after deploying (see README).
-  GoogleCredentialsSecret:
-    Type: AWS::SecretsManager::Secret
+  # 3. The Lambda's role. It has a FIXED name so Google can be told to trust
+  #    it (Workload Identity Federation). No Google key is stored anywhere:
+  #    the function proves who it is with this role's short-lived AWS
+  #    credentials and Google gives it a short-lived token in return.
+  AssistantRole:
+    Type: AWS::IAM::Role
     Properties:
-      Name: !Sub "${AWS::StackName}/google-service-account"
-      Description: Google service account key JSON for the family calendar.
-      SecretString: '{"placeholder": "replace me with the service account key JSON"}'
+      RoleName: !Sub "${AWS::StackName}-assistant"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AssistantPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadFamilyMembers
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Scan]
+                Resource: !GetAtt FamilyMembersTable.Arn
+              - Sid: PendingActions
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt PendingActionsTable.Arn
+              - Sid: CallClaudeOnBedrock
+                Effect: Allow
+                Action: bedrock-mantle:CreateInference
+                Resource: "*"
+              - Sid: SendTexts
+                Effect: Allow
+                Action: sms-voice:SendTextMessage
+                Resource: "*"
+              - Sid: CreateReminderSchedules
+                Effect: Allow
+                Action: scheduler:CreateSchedule
+                Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ReminderScheduleGroup}/*"
+              - Sid: HandSchedulerItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SchedulerInvokeRole.Arn
 
   # 4. Reminders. The assistant creates one-time EventBridge schedules in this
   #    group; each one calls the Lambda function at the right moment.
@@ -148,6 +201,7 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-assistant"
       CodeUri: src/
       Handler: app.handler
+      Role: !GetAtt AssistantRole.Arn
 
       # A failed run texts "something went wrong" instead of retrying
       EventInvokeConfig:
@@ -156,7 +210,10 @@ Resources:
         Variables:
           FAMILY_TABLE: !Ref FamilyMembersTable
           PENDING_TABLE: !Ref PendingActionsTable
-          GOOGLE_SECRET_ARN: !Ref GoogleCredentialsSecret
+          GOOGLE_PROJECT_NUMBER: !Ref GoogleProjectNumber
+          GOOGLE_POOL_ID: !Ref GooglePoolId
+          GOOGLE_PROVIDER_ID: !Ref GoogleProviderId
+          GOOGLE_SERVICE_ACCOUNT: !Ref GoogleServiceAccountEmail
           GOOGLE_CALENDAR_ID: !Ref GoogleCalendarId
           FAMILY_TIMEZONE: !Ref FamilyTimeZone
           FAMILY_NAME: !Ref FamilyName
@@ -165,30 +222,6 @@ Resources:
           FALLBACK_MODEL_ID: !Ref FallbackModelId
           SCHEDULE_GROUP: !Ref ReminderScheduleGroup
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
-      Policies:
-        - DynamoDBReadPolicy:
-            TableName: !Ref FamilyMembersTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref PendingActionsTable
-        - AWSSecretsManagerGetSecretValuePolicy:
-            SecretArn: !Ref GoogleCredentialsSecret
-        - Statement:
-            - Sid: CallClaudeOnBedrock
-              Effect: Allow
-              Action: bedrock-mantle:CreateInference
-              Resource: "*"
-            - Sid: SendTexts
-              Effect: Allow
-              Action: sms-voice:SendTextMessage
-              Resource: "*"
-            - Sid: CreateReminderSchedules
-              Effect: Allow
-              Action: scheduler:CreateSchedule
-              Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ReminderScheduleGroup}/*"
-            - Sid: HandSchedulerItsRole
-              Effect: Allow
-              Action: iam:PassRole
-              Resource: !GetAtt SchedulerInvokeRole.Arn
       Events:
         IncomingText:
           Type: SNS
@@ -199,9 +232,9 @@ Outputs:
   InboundSmsTopicArn:
     Description: Point your phone number's two-way SMS at this topic.
     Value: !Ref InboundSmsTopic
-  GoogleSecretName:
-    Description: Paste your Google service account key JSON into this secret.
-    Value: !Sub "${AWS::StackName}/google-service-account"
+  LambdaRoleName:
+    Description: The AWS role Google must trust (see README, Google Calendar step 6).
+    Value: !Ref AssistantRole
   FamilyMembersTableName:
     Description: Add family members here (see scripts/add_member.sh).
     Value: !Ref FamilyMembersTable
