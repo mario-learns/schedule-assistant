@@ -1,0 +1,4 @@
+anthropic[bedrock]==2.16.0
+google-auth==2.63.1
+requests==2.34.2
+tzdata

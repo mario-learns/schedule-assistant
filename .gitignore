@@ -1,0 +1,13 @@
+.aws-sam/
+samconfig.toml
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+*.json.key
+service-account*.json
+family-members.json
+.env
+*.pem
+tests/
+.github/workflows/tests.yml

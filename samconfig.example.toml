@@ -1,0 +1,17 @@
+# Example deploy settings
+# Copy to samconfig.toml (which git ignores), fill in your own values, then:
+#   sam build && sam deploy
+
+
+[default.deploy.parameters]
+stack_name = "family-aiassistant"
+region = "us-east-1"
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+parameter_overrides = [
+  "OriginationIdentity=phone-0123456789abcdef0123456789abcdef",
+  "GoogleCalendarId=example1234567890@group.calendar.google.com",
+  "FamilyTimeZone=America/New_York",
+  "FamilyName=Example",
+]

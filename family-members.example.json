@@ -1,0 +1,7 @@
+{
+  "family-assistant-family-members": [
+    {"PutRequest": {"Item": {"phone": {"S": "+15550000001"}, "name": {"S": "Mom"}}}},
+    {"PutRequest": {"Item": {"phone": {"S": "+15550000002"}, "name": {"S": "Dad"}}}},
+    {"PutRequest": {"Item": {"phone": {"S": "+15550000003"}, "name": {"S": "Sam"}}}}
+  ]
+}
