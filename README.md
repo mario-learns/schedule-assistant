@@ -1,5 +1,5 @@
 # Family Texting Assistant
-A serverless AI assistant that a family reaches by plain text message. Text it like you'd text a person, and it turns the request into real actions. Powered by Claude on Amazon Bedrock and the whole system deploys into one AWS account with a single command.
+A serverless AI assistant that a family reaches by plain text message. Text it like you'd text a person, and it turns the request into real actions. Powered by Amazon's Nova 2 on Amazon Bedrock and the whole system deploys into one AWS account with a single command.
 
 ## Features
 
