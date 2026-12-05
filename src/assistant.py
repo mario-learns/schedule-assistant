@@ -12,11 +12,12 @@ sender replies YES.
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 
-from anthropic import AnthropicBedrockMantle, BetaFallbackState, BetaRefusalFallbackMiddleware
+import boto3
 
 import calendar_api
 import config
@@ -33,7 +34,7 @@ TOOLS = [
             "about it once the sender confirms. Does not create anything until the sender replies "
             "YES. Calling it again replaces the queued event."
         ),
-        "strict": True,
+
         "input_schema": {
             "type": "object",
             "properties": {
@@ -51,7 +52,6 @@ TOOLS = [
     {
         "name": "list_upcoming",
         "description": "List events on the family calendar from now until a number of days ahead.",
-        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -67,7 +67,6 @@ TOOLS = [
             "Queue a reminder text to be sent later, to the whole family or just the sender. "
             "Does not schedule anything until the sender replies YES."
         ),
-        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -81,6 +80,13 @@ TOOLS = [
     },
 ]
 
+# Tools for Bedrock's API.
+TOOL_CONFIG = {
+    "tools": [
+        {"toolSpec": {"name": t["name"]}, "description": t["description"], "inputSchema": t["input_schema"]}
+        for t in TOOLS
+    ]
+}
 
 @dataclass
 class Result:
@@ -88,15 +94,15 @@ class Result:
     queued_action: dict | None = None  # set when Claude queued something needing YES
     tool_log: list = field(default_factory=list)
 
-
 @lru_cache(maxsize=1)
-def _client() -> AnthropicBedrockMantle:
-    # If the main model declines a request, the SDK retries it on the fallback model.
-    return AnthropicBedrockMantle(
-        aws_region=config.AWS_REGION,
-        middleware=[BetaRefusalFallbackMiddleware([{"model": config.FALLBACK_MODEL_ID}])],
-    )
+def _client():
+    # Bedrock's standard endpoint. boto3 signs requests with the Lambda's own AWS role.
+    return boto3.client("bedrock-runtime", region_name=config.AWS_REGION)
 
+def _text_of(message: dict) -> str:
+    """Join the text parts of a reply, dropping any <thinking>...</thinking> notes."""
+    text = " ".join(part["text"] for part in message.get("content", []) if "text" in part)
+    return re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL).strip()
 
 def _system_prompt(sender: dict, members: list[dict], pending: dict | None) -> str:
     now = datetime.now(config.TIMEZONE)
@@ -156,54 +162,54 @@ def _run_tool(name: str, args: dict, result: Result) -> str:
 
     raise ValueError(f"Unknown tool {name}")
 
-
 def run(sender: dict, text: str, members: list[dict], pending: dict | None = None) -> Result:
     """Turn one incoming text into a reply (and maybe a queued action)."""
     result = Result(reply="")
-    messages = [{"role": "user", "content": text}]
+    messages = [{"role": "user", "content": [{"text": text}]}]
+    system = [{"text": _system_prompt(sender, members, pending)}]
 
-    # One fallback state per conversation keeps follow-up turns on whichever
-    # model accepted the first one.
-    with BetaFallbackState():
-        for _ in range(MAX_TOOL_ROUNDS):
-            response = _client().beta.messages.create(
-                model=config.MODEL_ID,
-                max_tokens=4000,
-                # Thinking is on automatically; low effort keeps texts fast and cheap.
-                output_config={"effort": "low"},
-                system=_system_prompt(sender, members, pending),
-                tools=TOOLS,
-                messages=messages,
-            )
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = _client().converse(
+            modelId=config.MODEL_ID,
+            system=system,
+            messages=messages,
+            toolConfig=TOOL_CONFIG,
+            # Temperature 0 makes the model stick closely to the tools and instructions.
+            inferenceConfig={"maxTokens": 2000, "temperature": 0},
+        )
+        message = response["output"]["message"]
+        stop_reason = response["stopReason"]
 
-            if response.stop_reason == "refusal":
-                result.reply = "Sorry, I can't help with that one."
-                return result
+        if stop_reason in ("content_filtered", "guardrail_intervened"):
+            result.reply = "Sorry, I can't help with that one."
+            return result
 
-            if response.stop_reason != "tool_use":
-                result.reply = " ".join(b.text for b in response.content if b.type == "text").strip()
-                break
+        if stop_reason != "tool_use":
+            result.reply = _text_of(message)
+            break
 
-            # Keep Claude's whole turn (including thinking) in the history.
-            messages.append({"role": "assistant", "content": response.content})
-            tool_results = []
-            for block in response.content:
-                if block.type != "tool_use":
-                    continue
-                try:
-                    output, is_error = _run_tool(block.name, block.input, result), False
-                except Exception as exc:  # tell Claude what went wrong so it can fix it
-                    log.warning("Tool %s failed: %s", block.name, exc)
-                    output, is_error = f"Error: {exc}", True
-                result.tool_log.append({"tool": block.name, "input": block.input, "error": is_error})
-                tool_results.append({
-                    "type": "tool_result", "tool_use_id": block.id,
-                    "content": output, "is_error": is_error,
-                })
-            # All results for one turn go back together in one message.
-            messages.append({"role": "user", "content": tool_results})
-        else:
-            result.reply = "Sorry, that took me too many steps. Could you try saying it a simpler way?"
+        # Keep the model's whole turn in the history.
+        messages.append(message)
+        tool_results = []
+        for part in message["content"]:
+            if "toolUse" not in part:
+                continue
+            call = part["toolUse"]
+            try:
+                output, is_error = _run_tool(call["name"], call["input"], result), False
+            except Exception as exc:  # tell the model what went wrong so it can fix it
+                log.warning("Tool %s failed: %s", call["name"], exc)
+                output, is_error = f"Error: {exc}", True
+            result.tool_log.append({"tool": call["name"], "input": call["input"], "error": is_error})
+            tool_results.append({"toolResult": {
+                "toolUseId": call["toolUseId"],
+                "content": [{"text": output}],
+                "status": "error" if is_error else "success",
+            }})
+        # All results for one turn go back together in one message.
+        messages.append({"role": "user", "content": tool_results})
+    else:
+        result.reply = "Sorry, that took me too many steps. Could you try saying it a simpler way?"
 
     if not result.reply:
         result.reply = "Sorry, I didn't catch that. Could you say it another way?"
