@@ -90,7 +90,7 @@ def create_event(title: str, start: str, end: str | None = None, all_day: bool =
 
 
 def list_upcoming(days: int = 7) -> list[dict]:
-    """Events from now until `days` from now, simplified for Claude to read."""
+    """Events from now until `days` from now, simplified for the model to read."""
     now = datetime.now(config.TIMEZONE)
     params = {
         "timeMin": now.isoformat(),

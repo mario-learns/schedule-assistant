@@ -1,9 +1,9 @@
-"""The AI part: ask Claude .
+"""The AI part: ask Amazon Nova 2 .
 
 How it works:
-1. Send Claude the text plus a list of tools it may use.
-2. Claude either answers, or asks us to run a tool (e.g. list_upcoming).
-3. We run the tool, send the result back, and repeat until Claude answers.
+1. Send Amazon Nova 2 the text plus a list of tools it may use.
+2. Amazon Nova 2 either answers, or asks us to run a tool (e.g. list_upcoming).
+3. We run the tool, send the result back, and repeat until Amazon Nova 2 answers.
 
 Tools that would message other people (create_event, send_reminder) do NOT
 act right away. They only *queue* the action; app.py carries it out after the
@@ -91,7 +91,7 @@ TOOL_CONFIG = {
 @dataclass
 class Result:
     reply: str
-    queued_action: dict | None = None  # set when Claude queued something needing YES
+    queued_action: dict | None = None  # set when Amazon Nova 2 queued something needing YES
     tool_log: list = field(default_factory=list)
 
 @lru_cache(maxsize=1)

@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Family texting assistant. Family members text a phone number, Claude (on
+  Family texting assistant. Family members text a phone number, Amazon Nova 2 (on
   Amazon Bedrock) works out what they want, and the assistant adds events to
   the shared family Google Calendar, answers "what's coming up?", and schedules
   reminder texts.
@@ -28,13 +28,13 @@ Parameters:
     Description: Used in the assistant's greeting, e.g. "the Garcia family assistant".
   ModelId:
     Type: String
-    Default: anthropic.claude-opus-5-5
-    Description: The Claude model on Amazon Bedrock.
+    Default: us.amazon.nova-2-lite-v1:0
+    Description: The Amazon Nova model on Amazon Bedrock (an inference profile ID).
   FallbackModelId:
     Type: String
-    Default: anthropic.claude-opus-4-8
+    Default: us.amazon.nova-2-lite-v1:0
     Description: Model to retry on if the main model declines a request.
-  # Google sign-in (Workload Identity Federation). None of these are secrets.
+  # Google sign-in (Workload Identity Federation); remember, none of these are secrets.
   GoogleProjectNumber:
     Type: String
     Description: Your Google Cloud project NUMBER (digits only, not the project ID).
@@ -141,11 +141,13 @@ Resources:
               - Sid: PendingActions
                 Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
-                Resource: !GetAtt PendingActionsTable.Arn
-              - Sid: CallClaudeOnBedrock
+                Resource: !GetAtt PendingActionsTable.Arn.
+              - Sid: CallNovaOnBedrock
                 Effect: Allow
-                Action: bedrock-mantle:CreateInference
-                Resource: "*"
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.nova-*"
+                  - "arn:aws:bedrock:*::foundation-model/amazon.nova-*"
               - Sid: SendTexts
                 Effect: Allow
                 Action: sms-voice:SendTextMessage
@@ -193,7 +195,7 @@ Resources:
                   - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-assistant:*"
 
   # 5. Lambda function.
-  #    - Incoming text (from SNS) goes to Claude and a repply is sent via SMS
+  #    - Incoming text (from SNS) goes to Amazon Nova 2 and a repply is sent via SMS
   #    - Reminder (from the scheduler) sends the reminder texts if specified 
   AssistantFunction:
     Type: AWS::Serverless::Function
@@ -219,7 +221,6 @@ Resources:
           FAMILY_NAME: !Ref FamilyName
           ORIGINATION_IDENTITY: !Ref OriginationIdentity
           MODEL_ID: !Ref ModelId
-          FALLBACK_MODEL_ID: !Ref FallbackModelId
           SCHEDULE_GROUP: !Ref ReminderScheduleGroup
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
       Events:
