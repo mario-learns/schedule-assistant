@@ -142,7 +142,7 @@ def _check_time(value: str, field_name: str) -> datetime:
 
 
 def _run_tool(name: str, args: dict, result: Result) -> str:
-    """Run one tool and return a short text result for Claude."""
+    """Run one tool and return a short text result for Amazon Nova 2."""
     if name == "list_upcoming":
         days = max(1, min(int(args.get("days", 7)), 60))
         events = calendar_api.list_upcoming(days)
